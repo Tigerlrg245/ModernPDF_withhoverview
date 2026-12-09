@@ -317,7 +317,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       };
     }
 
-    function findDisplayCrop(lines, point, dest, pageWidth) {
+    function findDisplayCrop(lines, point, dest, pageWidth, pageHeight) {
       if (typeof dest !== 'string') return null;
       const match = /^(equation|eq|figure|fig)\.(.+)$/i.exec(dest);
       if (!match) return null;
@@ -346,43 +346,69 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           bottom: Math.min(lines[last + 1]?.top ?? Infinity, body.at(-1).bottom + 7) };
       }
       let last = i;
-      while (last + 1 < lines.length && last - i < 4
-        && lines[last + 1].top - lines[last].bottom < 7
-        && Math.abs(lines[last + 1].left - line.left) < 35) last++;
-      // Captions in this style sit below the illustration. A preceding full-width
-      // prose line provides a safer upper bound than the caption anchor alone.
-      const before = lines.slice(0, i).findLast(row => row.right - row.left > pageWidth * 0.49);
+      let captionBottom = line.bottom;
+      for (let j = i + 1; j < lines.length && j <= i + 32; j++) {
+        const next = lines[j];
+        if (next.top - lines[last].bottom >= 7) break;
+        if (Math.abs(next.left - line.left) < 25) {
+          last = j;
+        } else {
+          // A superscript or subscript may be extracted as its own row. Keep
+          // it, but don't use its baseline or indentation to end the caption.
+          const neighbor = lines[j + 1];
+          const nearCaptionBaseline = Math.abs(next.y - lines[last].y) <= 7 ||
+            (neighbor && Math.abs(neighbor.left - line.left) < 25 && Math.abs(neighbor.y - next.y) <= 7);
+          if (!nearCaptionBaseline || next.left < line.left || next.right - next.left > 45) break;
+        }
+        captionBottom = Math.max(captionBottom, next.bottom);
+      }
+      // A running head at the top of the page can be narrower than the body
+      // column. Treat it as page furniture, not as part of the illustration.
+      const first = lines[0];
+      const runningHead = i > 0 && first.bottom < pageHeight * 0.17 &&
+        lines[1].top - first.bottom > 18 &&
+        (/^\d{1,5}$/.test(first.text) ||
+          (/^\d{1,5}\s|\s\d{1,5}$/.test(first.text) && /[A-Z]{2}/.test(first.text) && first.text === first.text.toUpperCase()))
+        ? first : null;
+      const before = lines.slice(0, i).findLast(row => row === runningHead || row.right - row.left > pageWidth * 0.49);
       const top = Math.max(0, line.top - 300, before ? before.bottom + 5 : 0);
       if (line.top - top < 24) return null;
-      return { left: pageWidth * 0.12, right: pageWidth * 0.88,
-        top, bottom: lines[last].bottom + 7 };
+      return { left: 0, right: pageWidth, top, bottom: captionBottom + 7, figure: true };
     }
 
-    function trimFigureSides(canvas, scale, cssScale) {
+    function trimFigureInk(canvas, scale, cssScale, maxWidth) {
       const ctx = canvas.getContext('2d');
       const { width, height } = canvas;
       const pixels = ctx.getImageData(0, 0, width, height).data;
-      let left = width, right = 0;
+      let left = width, right = -1, top = height, bottom = -1;
       for (let y = 0; y < height; y++) {
         for (let x = 0, j = y * width * 4; x < width; x++, j += 4) {
-          if (pixels[j + 3] > 100 && Math.min(pixels[j], pixels[j + 1], pixels[j + 2]) < 180) {
+          if (pixels[j + 3] > 100 && Math.min(pixels[j], pixels[j + 1], pixels[j + 2]) < 248) {
             left = Math.min(left, x);
             right = Math.max(right, x);
+            top = Math.min(top, y);
+            bottom = y;
           }
         }
       }
-      if (right <= left) return canvas;
-      const pad = Math.ceil(12 * scale);
+      if (right < left) {
+        const displayScale = Math.min(cssScale / scale, maxWidth / width);
+        canvas.style.width = `${width * displayScale}px`;
+        canvas.style.height = `${height * displayScale}px`;
+        return canvas;
+      }
+      const pad = Math.ceil(10 * scale);
       left = Math.max(0, left - pad);
-      right = Math.min(width, right + pad + 1);
-      const cropWidth = right - left;
-      if (cropWidth >= width - pad) return canvas;
+      top = Math.max(0, top - pad);
+      const cropWidth = Math.min(width, right + pad + 1) - left;
+      const cropHeight = Math.min(height, bottom + pad + 1) - top;
+      const displayScale = Math.min(cssScale / scale, maxWidth / cropWidth);
       const cropped = document.createElement('canvas');
       cropped.width = cropWidth;
-      cropped.height = height;
-      cropped.style.width = `${cropWidth * cssScale / scale}px`;
-      cropped.style.height = canvas.style.height;
-      cropped.getContext('2d').drawImage(canvas, left, 0, cropWidth, height, 0, 0, cropWidth, height);
+      cropped.height = cropHeight;
+      cropped.style.width = `${cropWidth * displayScale}px`;
+      cropped.style.height = `${cropHeight * displayScale}px`;
+      cropped.getContext('2d').drawImage(canvas, left, top, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight);
       return cropped;
     }
 
@@ -432,7 +458,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const statement = findStatement(lines, point, dest);
         const targetTop = statement ? statement.heading.top - 5 : point ? point.y - 18 : 0;
         const contextTop = Math.max(0, Math.min(base.height - 35, targetTop));
-        const display = findDisplayCrop(lines, point, dest, base.width);
+        const display = findDisplayCrop(lines, point, dest, base.width, base.height);
         const framed = statement?.bounds || display;
         const bounds = framed || {
           left: 0, right: base.width, top: contextTop, bottom: Math.min(base.height, contextTop + 260)
@@ -441,8 +467,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const top = Math.max(0, bounds.top);
         const width = Math.min(base.width, bounds.right) - left;
         const height = Math.min(base.height, bounds.bottom) - top;
-        const cssScale = Math.min(PREVIEW_MAX_SCALE, Math.min(PREVIEW_MAX_WIDTH,
-          window.innerWidth - PREVIEW_EDGE * 2 - 4) / width);
+        const maxWidth = Math.min(PREVIEW_MAX_WIDTH, window.innerWidth - PREVIEW_EDGE * 2 - 4);
+        const cssScale = Math.min(PREVIEW_MAX_SCALE, maxWidth / (display?.figure ? width * 0.76 : width));
         if (!(width > 0 && height > 0 && cssScale > 0)) throw new Error('Empty PDF preview');
         const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
         const scale = cssScale * pixelRatio;
@@ -460,8 +486,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         });
         await request.renderTask.promise;
         request.renderTask = null;
-        const image = display && typeof dest === 'string' && /^fig(?:ure)?\./i.test(dest)
-          ? trimFigureSides(canvas, scale, cssScale) : canvas;
+        const image = display?.figure ? trimFigureInk(canvas, scale, cssScale, maxWidth) : canvas;
         image.setAttribute('role', 'img');
         image.setAttribute('aria-label', statement?.bounds ? 'Rendered PDF statement' :
           display ? 'Rendered PDF figure or equation' : 'Rendered PDF context');
