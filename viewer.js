@@ -276,9 +276,37 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           top: y - fontSize * ascent, bottom: y + fontSize * descent
         });
       }
-      fragments.sort((a, b) => a.y - b.y);
+      // TeX can draw a macron as a free-standing glyph above the identifier.
+      // Attach it to the overlapping letter before rebuilding text rows. Do
+      // not interpret a minus or a horizontal rule as an accent.
+      const accents = /^[¯‾\u0304\u0305]$/u;
+      const byBaseline = [...fragments].sort((a, b) => a.y - b.y);
+      for (let i = 0; i < byBaseline.length; i++) {
+        const mark = byBaseline[i];
+        if (!accents.test(mark.text)) continue;
+        let best;
+        for (let j = i + 1; j < byBaseline.length; j++) {
+          const base = byBaseline[j];
+          const rise = base.y - mark.y;
+          if (rise > mark.size * 0.65) break;
+          if (rise < base.size * 0.12 || rise > base.size * 0.55 ||
+              mark.x < base.x - base.size * 0.22 || mark.x > base.right || accents.test(base.text)) continue;
+          const width = (base.right - base.x) / base.text.length;
+          if (width <= 0) continue;
+          const index = Math.max(0, Math.min(base.text.length - 1, Math.floor((mark.x - base.x) / width)));
+          if (!/\p{L}/u.test(base.text[index])) continue;
+          const xOffset = Math.abs(mark.x - (base.x + index * width));
+          const score = xOffset + Math.abs(rise - base.size * 0.28);
+          if (!best || score < best.score) best = { base, index, score };
+        }
+        if (best) {
+          (best.base.macrons ||= new Set()).add(best.index + 1);
+          mark.attachedAccent = true;
+        }
+      }
       const rows = [];
-      for (const fragment of fragments) {
+      for (const fragment of byBaseline) {
+        if (fragment.attachedAccent) continue;
         const row = rows.at(-1);
         if (row && Math.abs(row.y - fragment.y) <= Math.max(1, Math.min(row.size, fragment.size) * 0.32)
             && Math.min(row.size, fragment.size) >= Math.max(row.size, fragment.size) * 0.73) {
@@ -294,8 +322,12 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           if (i && (parts[i].leadingSpace || parts[i - 1].trailingSpace ||
             parts[i].x - parts[i - 1].right > row.size * 0.10)) text += ' ';
           parts[i].start = text.length;
-          text += parts[i].text;
-          parts[i].end = text.length;
+          const part = parts[i];
+          for (let j = 0; j < part.text.length; j++) {
+            text += part.text[j];
+            if (part.macrons?.has(j + 1)) text += '\u0304';
+          }
+          part.end = text.length;
         }
         return {
           text, parts, y: row.y, left: parts[0].x,
@@ -517,6 +549,22 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       return frame;
     }
 
+    function renderPreviewCrop(page, { left, top, width, height }, cssScale) {
+      const scale = cssScale * Math.min(window.devicePixelRatio || 1, 2);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(width * scale);
+      canvas.height = Math.ceil(height * scale);
+      canvas.style.width = `${width * cssScale}px`;
+      canvas.style.height = `${height * cssScale}px`;
+      const task = page.render({
+        canvasContext: canvas.getContext('2d'),
+        viewport: page.getViewport({ scale }),
+        transform: [1, 0, 0, 1, -left * scale, -top * scale],
+        annotationMode: pdfjsLib.AnnotationMode.DISABLE
+      });
+      return { canvas, scale, task };
+    }
+
     async function showInternalLinkPreview(dest, request) {
       if (!previewIsLive(request)) return;
       const tooltip = createPreviewTooltip(request);
@@ -550,21 +598,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const maxWidth = Math.min(PREVIEW_MAX_WIDTH, window.innerWidth - PREVIEW_EDGE * 2 - 20);
         const cssScale = Math.min(PREVIEW_MAX_SCALE, maxWidth / (display?.figure ? width * 0.76 : width));
         if (!(width > 0 && height > 0 && cssScale > 0)) throw new Error('Empty PDF preview');
-        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-        const scale = cssScale * pixelRatio;
-
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.ceil(width * scale);
-        canvas.height = Math.ceil(height * scale);
-        canvas.style.width = `${width * cssScale}px`;
-        canvas.style.height = `${height * cssScale}px`;
-        request.renderTask = page.render({
-          canvasContext: canvas.getContext('2d'),
-          viewport: page.getViewport({ scale }),
-          transform: [1, 0, 0, 1, -left * scale, -top * scale],
-          annotationMode: pdfjsLib.AnnotationMode.DISABLE
-        });
-        await request.renderTask.promise;
+        const { canvas, scale, task } = renderPreviewCrop(page, { left, top, width, height }, cssScale);
+        request.renderTask = task;
+        await task.promise;
         request.renderTask = null;
         if (!previewIsLive(request)) return;
         if (!previewLinks.has(page)) {
@@ -651,11 +687,12 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
     let definitionShowTimer;
     let definitionHideTimer;
     let definitionCard;
+    let definitionRenderTask;
     const termWords = /[\p{L}][\p{L}\p{N}'’-]*/gu;
     // PDF.js may split the name, parentheses and argument into separate glyphs.
     // Match the notation as written (including case and argument count).
-    const functionApps = /(?<![\p{L}\p{N}_])[\p{L}][\p{L}\p{N}_′']{0,11}\s*\(\s*[\p{L}\p{N}][\p{L}\p{N}_′'\s,;+\-−×·/*^]{0,36}\)/gu;
-    const functionSignature = /^[\p{L}][\p{L}\p{N}_′']*\((?:[\p{L}][\p{L}\p{N}_′']*)(?:[,;][\p{L}][\p{L}\p{N}_′']*)*\)$/u;
+    const functionApps = /(?<![\p{L}\p{M}\p{N}_])[\p{L}][\p{L}\p{M}\p{N}_′']{0,11}\s*\(\s*[\p{L}\p{N}][\p{L}\p{M}\p{N}_′'\s,;+\-−×·/*^]{0,36}\)/gu;
+    const functionSignature = /^\p{L}[\p{L}\p{M}\p{N}_′']*\(\p{L}[\p{L}\p{M}\p{N}_′']*(?:[,;]\p{L}[\p{L}\p{M}\p{N}_′']*)*\)$/u;
     const notationKey = value => '@' + value.normalize('NFKC').replace(/\s+/g, '').replace(/−/g, '-');
     const normalizeDefinitionText = text => text.normalize('NFKC').replace(/\s+/g, ' ').trim();
     const definitionKey = text => (normalizeDefinitionText(text).toLowerCase().match(termWords) || []).join(' ');
@@ -705,10 +742,11 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const proseDefinition = /^(?:be\b|denotes\b|means\b|is\s+(?:the|an?|defined)\b)/i.test(after);
         // A display starting with f(x) = … is a candidate, not proof it's a
         // definition. Never learn from an arbitrary equality inside prose.
-        const display = equality && /^(?:\([\d.]+\)\s*)?$/.test(before);
+        const isolated = /^(?:\([\d.]+\)\s*)?$/.test(before);
+        const display = equality && isolated;
         const signaled = explicit || (introduced || previousIntroduces) && (equality || proseDefinition) ||
           /\b(?:denoted\s+by|denote\s+(?:it|this)\s+by)\s*$/i.test(before) || proseDefinition;
-        if (signaled || display) found.push({ term, key, strength: signaled ? 2 : 0 });
+        if (signaled || display) found.push({ term, key, isolated, strength: signaled ? 2 : 0 });
       }
       return found;
     }
@@ -719,11 +757,19 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const a = Math.max(start, part.start), b = Math.min(end, part.end);
         if (a >= b) continue;
         const widthPerChar = (part.right - part.x) / (part.end - part.start);
-        boxes.push({
+        const box = {
           left: part.x + (a - part.start) * widthPerChar,
           right: part.x + (b - part.start) * widthPerChar,
           top: part.top, bottom: part.bottom
-        });
+        };
+        const prior = boxes.at(-1);
+        if (prior && box.left <= prior.right + 4) {
+          prior.right = Math.max(prior.right, box.right);
+          prior.top = Math.min(prior.top, box.top);
+          prior.bottom = Math.max(prior.bottom, box.bottom);
+        } else {
+          boxes.push(box);
+        }
       }
       return boxes;
     }
@@ -765,11 +811,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
 
         const first = normalizeDefinitionText(line.text);
         const excerpt = [first];
+        const sourceLines = [line];
         for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
           const next = lines[j];
           if (next.top - lines[j - 1].bottom >= 12 || Math.abs(next.left - line.left) >= 55 ||
               STATEMENT.test(next.text) || PROOF.test(next.text)) break;
           excerpt.push(normalizeDefinitionText(next.text));
+          sourceLines.push(next);
         }
         const passage = excerpt.join(' ');
         const formal = /^(?:Definition\b|Def\.)/i.test(first);
@@ -786,7 +834,14 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           const prior = glossary.get(entry.key);
           if (!prior || entry.strength > prior.strength) {
             const context = entry.key.startsWith('@') && previous ? previous + '\n' + passage : passage;
-            glossary.set(entry.key, { ...entry, number,
+            const cropLines = entry.isolated ? [line] : sourceLines;
+            const bounds = {
+              left: Math.min(...cropLines.map(row => row.left)) - 10,
+              right: Math.max(...cropLines.map(row => row.right)) + 10,
+              top: line.top - (entry.isolated ? 7 : 4),
+              bottom: Math.max(...cropLines.map(row => row.bottom)) + (entry.isolated ? 13 : 5)
+            };
+            glossary.set(entry.key, { ...entry, number, bounds,
               excerpt: context.length > 520 ? context.slice(0, 519) + '…' : context });
             introduced.add(entry.key);
           }
@@ -845,6 +900,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       clearTimeout(definitionHideTimer);
       definitionShowTimer = definitionHideTimer = null;
       definitionHover = null;
+      definitionRenderTask?.cancel();
+      definitionRenderTask = null;
       definitionCard?.remove();
       definitionCard = null;
     }
@@ -859,36 +916,73 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       }
     }
 
-    function showDefinitionReminder(hit, slot) {
+    async function showDefinitionReminder(hit, slot) {
       if (definitionHover !== hit || !slot.canvas.isConnected || previewStack.length) return;
-      const { term, number, excerpt, strength } = hit.definition;
+      const doc = pdfDoc;
+      const { term, number, bounds, excerpt, strength } = hit.definition;
+      const caption = strength ? 'Definition' : 'Earlier equation';
       const card = document.createElement('aside');
       card.className = 'link-preview-tooltip definition-reminder';
-      card.setAttribute('aria-label', strength ? 'Definition from this PDF' : 'Earlier equation from this PDF');
-      const heading = document.createElement('strong');
-      heading.textContent = strength ? term : `${term} · earlier equation`;
-      const quote = document.createElement('p');
-      quote.textContent = excerpt;
+      card.setAttribute('aria-label', `${caption} of ${term} in this PDF`);
+      const footer = document.createElement('div');
+      footer.className = 'definition-reminder-footer';
+      const label = document.createElement('span');
+      label.textContent = caption;
       const source = document.createElement('button');
       source.type = 'button';
-      source.textContent = 'Go to PDF page ' + number;
+      source.textContent = `Go to PDF page ${number}`;
       source.addEventListener('click', () => {
         closeDefinitionReminder();
         goToPageNumber(number);
       });
-      card.append(heading, quote, source);
+      footer.append(label, source);
+      const loading = previewNotice('Loading source…');
+      card.append(loading, footer);
       card.addEventListener('mouseenter', () => clearTimeout(definitionHideTimer));
       card.addEventListener('mouseleave', leaveDefinitionReminder);
       card.addEventListener('focusout', leaveDefinitionReminder);
       document.body.append(card);
       definitionCard = card;
-      const rect = slot.canvas.getBoundingClientRect();
-      const { width, height } = slot.definitionData;
-      positionTooltip(card, {
-        left: rect.left + hit.left / width * rect.width,
-        top: rect.top + hit.top / height * rect.height,
-        bottom: rect.top + hit.bottom / height * rect.height
-      });
+
+      const place = () => {
+        const rect = slot.canvas.getBoundingClientRect();
+        const { width, height } = slot.definitionData;
+        card.style.maxHeight = 'none';
+        positionTooltip(card, {
+          left: rect.left + hit.left / width * rect.width,
+          top: rect.top + hit.top / height * rect.height,
+          bottom: rect.top + hit.bottom / height * rect.height
+        });
+      };
+      const live = () => definitionCard === card && pdfDoc === doc && slot.canvas.isConnected;
+      place();
+      try {
+        const page = await doc.getPage(number);
+        if (!live()) return;
+        const base = page.getViewport({ scale: 1 });
+        const left = Math.max(0, bounds.left);
+        const top = Math.max(0, bounds.top);
+        const width = Math.min(base.width, bounds.right) - left;
+        const height = Math.min(base.height, bounds.bottom) - top;
+        const cssScale = Math.min(PREVIEW_MAX_SCALE, (window.innerWidth - PREVIEW_EDGE * 2 - 20) / width,
+          PREVIEW_MAX_WIDTH / width);
+        if (!(width > 0 && height > 0 && cssScale > 0)) throw new Error('Empty definition crop');
+        const { canvas, task } = renderPreviewCrop(page, { left, top, width, height }, cssScale);
+        definitionRenderTask = task;
+        await task.promise;
+        if (!live()) return;
+        definitionRenderTask = null;
+        canvas.setAttribute('role', 'img');
+        canvas.setAttribute('aria-label', excerpt);
+        loading.replaceWith(canvas);
+        place();
+      } catch (error) {
+        if (!live()) return;
+        definitionRenderTask = null;
+        console.warn('Could not render definition source', error);
+        loading.textContent = 'Source preview unavailable';
+        place();
+      }
     }
 
     pagesEl.addEventListener('pointermove', event => {
