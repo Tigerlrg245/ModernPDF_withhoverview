@@ -271,7 +271,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const ascent = Math.min(1.2, Math.max(0.75, style?.ascent ?? 0.85));
         const descent = Math.min(0.4, Math.max(0.22, -(style?.descent ?? -0.22)));
         fragments.push({
-          text: str.trim(), x, y, size: fontSize,
+          text: str.trim(), x, y, size: fontSize, leadingSpace: /^\s/.test(str), trailingSpace: /\s$/.test(str),
           right: x + width * Math.hypot(viewport.transform[0], viewport.transform[1]),
           top: y - fontSize * ascent, bottom: y + fontSize * descent
         });
@@ -291,11 +291,14 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const parts = row.fragments.sort((a, b) => a.x - b.x);
         let text = '';
         for (let i = 0; i < parts.length; i++) {
-          if (i && parts[i].x - parts[i - 1].right > row.size * 0.10) text += ' ';
+          if (i && (parts[i].leadingSpace || parts[i - 1].trailingSpace ||
+            parts[i].x - parts[i - 1].right > row.size * 0.10)) text += ' ';
+          parts[i].start = text.length;
           text += parts[i].text;
+          parts[i].end = text.length;
         }
         return {
-          text, y: row.y, left: parts[0].x,
+          text, parts, y: row.y, left: parts[0].x,
           right: Math.max(...parts.map(part => part.right)),
           top: Math.min(...parts.map(part => part.top)),
           bottom: Math.max(...parts.map(part => part.bottom))
@@ -640,152 +643,240 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       if (event.key === 'Escape' && previewStack.length) dismissPreview(previewStack.at(-1));
     });
 
-    // Definition reminders use the same PDF.js line cache as reference previews.
-    const definitionButton = el('definitionButton');
-    const definitionPanel = el('definitionPanel');
-    const definitionTerm = el('definitionTerm');
-    const definitionResults = el('definitionResults');
-    const definitionStatus = el('definitionStatus');
-    let definitionRequest = 0;
-    let selectedDefinitionTerm = '';
-    const normalizeTerm = text => text.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    // Build an in-memory glossary from the paper, then detect later mentions
+    // against PDF coordinates. Marks never intercept link clicks or selection.
+    const DEFINITION_DELAY_MS = 360;
+    let definitionIndexRun = 0;
+    let definitionHover;
+    let definitionShowTimer;
+    let definitionHideTimer;
+    let definitionCard;
+    const termWords = /[\p{L}][\p{L}\p{N}'’-]*/gu;
+    const normalizeDefinitionText = text => text.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    const definitionKey = text => (normalizeDefinitionText(text).toLowerCase().match(termWords) || []).join(' ');
 
-    function definitionSelection() {
-      const selection = window.getSelection();
-      const term = normalizeTerm(selection?.toString() || '');
-      return term.length <= 100 && pagesEl.contains(selection?.anchorNode) &&
-        pagesEl.contains(selection?.focusNode) ? term : '';
-    }
-
-    definitionButton.addEventListener('pointerdown', () => { selectedDefinitionTerm = definitionSelection(); });
-    definitionButton.addEventListener('click', event => {
-      event.preventDefault();
-      if (definitionPanel.matches(':popover-open')) {
-        definitionPanel.hidePopover();
-        return;
+    function definedTerms(first, passage) {
+      const terms = [];
+      const formal = /^(?:Definition\b|Def\.)\s*(?:[A-Z]?\d+(?:\.\d+)*\.?\s*)?\s*[:.]?\s*/i;
+      const heading = first.match(formal);
+      if (heading) {
+        const label = first.slice(heading[0].length);
+        const title = label.match(/^\(([^()]{2,80})\)/) || label.match(/^([\p{Lu}][\p{L}\s'’-]{1,60})[.:](?:\s|$)/u);
+        if (title) terms.push(title[1]);
       }
-      hideLinkPreview();
-      const term = definitionSelection() || (event.detail ? selectedDefinitionTerm : '');
-      selectedDefinitionTerm = '';
-      if (term) definitionTerm.value = term;
-      definitionPanel.showPopover({ source: definitionButton });
-      positionDefinitionPanel();
-      definitionTerm.focus();
-      if (term) lookupDefinition();
-      else definitionTerm.select();
-    });
-    definitionPanel.addEventListener('toggle', event => {
-      definitionButton.setAttribute('aria-expanded', String(event.newState === 'open'));
-      if (event.newState === 'closed') {
-        definitionRequest++;
-        definitionStatus.textContent = '';
-        definitionResults.replaceChildren();
-      }
-    });
-    function positionDefinitionPanel() {
-      if (!definitionPanel.matches(':popover-open')) return;
-      const anchor = definitionButton.getBoundingClientRect();
-      const rect = definitionPanel.getBoundingClientRect();
-      definitionPanel.style.left = `${Math.max(12, Math.min(anchor.right + 8, innerWidth - rect.width - 12))}px`;
-      // Keep a stable top while results arrive and the panel grows.
-      definitionPanel.style.top = `${Math.max(12, Math.min(anchor.top, innerHeight * 0.29))}px`;
-    }
-    window.addEventListener('resize', positionDefinitionPanel);
-    el('definitionForm').addEventListener('submit', event => {
-      event.preventDefault();
-      lookupDefinition();
-    });
-
-    function definitionMatches(lines, term) {
-      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const token = `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`;
-      const named = new RegExp(token, 'iu');
-      const explicit = /^(?:Definition|Def\.)\s*(?:[A-Z]?\d+(?:\.\d+)*\b|[:.(]|$)/i;
-      const cue = new RegExp(`(?:\\b(?:we\\s+define|we\\s+call|we\\s+say|called|known\\s+as|referred\\s+to\\s+as|define)\\b[^.!?;]{0,90}${token}|${token}[^.!?;]{0,45}\\b(?:is|are)\\s+(?:defined\\b|called\\b)|${token}\\s+(?:if\\s+and\\s+only\\s+if|means)\\b)`, 'iu');
-      const introductory = new RegExp(`^(?:(?:a|an)\\s+)?${token}\\s+is\\s+(?:a|an)\\s+`, 'iu');
-      const results = [];
-      const near = (a, b) => b && b.top - a.bottom < 12 && Math.abs(b.left - a.left) < 55;
-      for (let i = 0; i < lines.length; i++) {
-        const a = lines[i];
-        const b = lines[i + 1];
-        const c = lines[i + 2];
-        const hasNext = near(a, b) && !STATEMENT.test(b.text);
-        const first = normalizeTerm(a.text);
-        const second = hasNext ? normalizeTerm(b.text) : '';
-        const pair = `${first} ${second}`.trim();
-        const formal = explicit.test(first) && named.test(pair);
-        const signaled = cue.test(first) || (hasNext && cue.test(pair) && !cue.test(second));
-        if (!formal && !signaled && !introductory.test(pair)) continue;
-        const extra = hasNext && near(b, c) && !STATEMENT.test(c.text) && !PROOF.test(c.text)
-          ? ` ${normalizeTerm(c.text)}` : '';
-        const excerpt = pair + extra;
-        results.push({ excerpt: excerpt.length > 480 ? `${excerpt.slice(0, 479)}…` : excerpt,
-          strength: formal ? 2 : signaled ? 1 : 0 });
-        if (hasNext && named.test(second)) i++;
-      }
-      return results;
-    }
-
-    async function lookupDefinition() {
-      const id = ++definitionRequest;
-      const doc = pdfDoc;
-      const term = normalizeTerm(definitionTerm.value);
-      definitionResults.replaceChildren();
-      if (!doc || !term) {
-        definitionStatus.textContent = doc ? 'Select or type a term to look it up.' : 'Open a PDF to look up a term.';
-        return;
-      }
-      definitionStatus.textContent = 'Looking for definitions in this PDF…';
-      const here = currentPageIndex + 1;
-      const live = () => id === definitionRequest && doc === pdfDoc && definitionPanel.matches(':popover-open');
-      const hits = [];
-      let unreadable = 0;
-      let hasText = false;
-      for (let number = 1; number <= doc.numPages && live(); number++) {
-        if (number % 12 === 0) {
-          await new Promise(resolve => setTimeout(resolve, 0));
-          if (!live()) return;
+      const body = heading ? passage.replace(formal, '') : passage;
+      const patterns = [
+        /(?:^|[.!?]\s+)(?:A|An)\s+([\p{L}][\p{L}\p{N}\s'’-]{1,75}?)\s+is\s+(?:an?|said\s+to\s+be)\s+/giu,
+        /\bwe\s+define\s+(?:(?:the|an?)\s+)?([\p{L}][\p{L}\p{N}\s'’-]{1,75}?)\s+(?:as|by|to\s+be)\s+/giu,
+        /(?:^|[.!?]\s+)(?:(?:the|an?)\s+)?([\p{L}][\p{L}\p{N}\s'’-]{1,75}?)\s+is\s+defined\s+(?:as|by)\b/giu,
+        /\b(?:is|are)\s+(?:called|said\s+to\s+be)\s+(?:(?:the|an?)\s+)?([\p{L}][\p{L}\p{N}\s'’-]{1,75}?)(?=\s+(?:if|when|provided|whenever|of\s+the)\b|[.,;:]|$)/giu,
+        /\b(?:state|chain|distribution|class|matrix|measure|process)\s+(?:[\p{L}\p{N}]\s+)?is\s+([\p{L}][\p{L}\s-]{1,45}?)\s+if\b/giu,
+        /(?:^|[.!?]\s+)(?:The\s+term\s+)?[“"‘']([^”"’']{2,75})[”"’']\s+(?:means|is\s+defined\s+as)\s+/giu
+      ];
+      for (const pattern of patterns) {
+        // A cue may wrap onto the next line, but must start on this line.
+        const limit = (heading ? first.replace(formal, '') : first).length;
+        for (const match of body.matchAll(pattern)) {
+          if (match.index < limit) terms.push(match[1]);
         }
+      }
+      return terms.map(term => ({ term: normalizeDefinitionText(term), key: definitionKey(term) }))
+        .filter(({ key }) => key.length >= 3 && key.split(' ').length <= 7 &&
+          !/^(?:this|that|such|one|given|the|it|any|each|every|some|we|let|there)\b|\b(?:is|are|was|were|be|and|or|of\s+the)$/i.test(key));
+    }
+
+    function definitionBoxes(line, start, end) {
+      const boxes = [];
+      for (const part of line.parts) {
+        const a = Math.max(start, part.start), b = Math.min(end, part.end);
+        if (a >= b) continue;
+        const widthPerChar = (part.right - part.x) / (part.end - part.start);
+        boxes.push({
+          left: part.x + (a - part.start) * widthPerChar,
+          right: part.x + (b - part.start) * widthPerChar,
+          top: part.top, bottom: part.bottom
+        });
+      }
+      return boxes;
+    }
+
+    function indexDefinitionPage(lines, number, glossary) {
+      const hits = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const startOfLineHits = hits.length;
+        // Match longest terms first without treating punctuation as whitespace.
+        const words = [...line.text.matchAll(termWords)];
+        for (let start = 0; start < words.length; start++) {
+          let match;
+          let key = '';
+          for (let end = start; end < Math.min(words.length, start + 7); end++) {
+            if (end > start && !/^\s+$/.test(line.text.slice(
+              words[end - 1].index + words[end - 1][0].length, words[end].index))) break;
+            key += (end > start ? ' ' : '') + definitionKey(words[end][0]);
+            const definition = glossary.get(key) || (key.endsWith('s') && glossary.get(key.slice(0, -1)));
+            if (definition) match = { end, definition };
+          }
+          if (!match) continue;
+          const last = words[match.end];
+          for (const box of definitionBoxes(line, words[start].index, last.index + last[0].length)) {
+            hits.push({ ...box, definition: match.definition });
+          }
+          start = match.end;
+        }
+
+        const first = normalizeDefinitionText(line.text);
+        const excerpt = [first];
+        for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+          const next = lines[j];
+          if (next.top - lines[j - 1].bottom >= 12 || Math.abs(next.left - line.left) >= 55 ||
+              STATEMENT.test(next.text) || PROOF.test(next.text)) break;
+          excerpt.push(normalizeDefinitionText(next.text));
+        }
+        const passage = excerpt.join(' ');
+        const found = definedTerms(first, passage);
+        if (!found.length) continue;
+        const formal = /^(?:Definition\b|Def\.)/i.test(first);
+        // Don't mark the term in the line that is introducing it.
+        const keys = new Set(found.map(({ key }) => key));
+        for (let j = hits.length - 1; j >= startOfLineHits; j--) {
+          if (keys.has(hits[j].definition.key)) hits.splice(j, 1);
+        }
+        for (const entry of found) {
+          const prior = glossary.get(entry.key);
+          if (!prior || (formal && !prior.formal)) {
+            glossary.set(entry.key, { ...entry, number, formal,
+              excerpt: passage.length > 520 ? passage.slice(0, 519) + '…' : passage });
+          }
+        }
+      }
+      return hits;
+    }
+
+    async function indexDefinitionReminders(doc, run) {
+      const glossary = new Map();
+      const live = () => pdfDoc === doc && run === definitionIndexRun;
+      for (let number = 1; number <= doc.numPages && live(); number++) {
         try {
           const page = await doc.getPage(number);
           if (!live()) return;
-          if (!previewLines.has(page)) {
-            previewLines.set(page, readPreviewLines(page, page.getViewport({ scale: 1 })).catch(() => null));
-          }
+          const base = page.getViewport({ scale: 1 });
+          if (!previewLines.has(page)) previewLines.set(page, readPreviewLines(page, base).catch(() => null));
           const lines = await previewLines.get(page);
           if (!live()) return;
-          if (!lines) { unreadable++; continue; }
-          hasText ||= lines.length > 0;
-          for (const match of definitionMatches(lines, term)) hits.push({ ...match, number });
+          const slot = pages[number - 1];
+          if (slot && lines?.length) {
+            slot.definitionData = { width: base.width, height: base.height, hits: indexDefinitionPage(lines, number, glossary) };
+            if (slot.paint) paintDefinitionMarks(slot);
+          }
         } catch (error) {
-          unreadable++;
+          if (live()) console.warn('Could not index definitions on PDF page', number, error);
         }
-      }
-      if (!live()) return;
-      const seen = new Set();
-      const best = hits.sort((a, b) => Number(a.number > here) - Number(b.number > here) ||
-        b.strength - a.strength || Math.abs(a.number - here) - Math.abs(b.number - here))
-        .filter(hit => !seen.has(hit.excerpt) && seen.add(hit.excerpt)).slice(0, 6);
-      definitionStatus.textContent = best.length ? 'Possible definitions · excerpts from this PDF' :
-        !hasText ? 'No readable text found. Scanned pages need OCR first.' :
-          'No definition found. Try the singular form or the paper’s exact wording.';
-      if (unreadable) definitionStatus.textContent += ` Could not read ${unreadable} page(s).`;
-      for (const hit of best) {
-        const item = document.createElement('li');
-        const quote = document.createElement('p');
-        quote.textContent = hit.excerpt;
-        const source = document.createElement('button');
-        source.type = 'button';
-        source.textContent = `Go to PDF page ${hit.number}`;
-        source.addEventListener('click', () => {
-          if (pdfDoc !== doc) return;
-          definitionPanel.hidePopover();
-          goToPageNumber(hit.number);
-        });
-        item.append(quote, source);
-        definitionResults.append(item);
+        // Leave the main thread free to paint and respond on long documents.
+        if (number % 4 === 0) await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
+
+    function paintDefinitionMarks(slot) {
+      const data = slot.definitionData;
+      if (!data?.hits.length || slot.definitionLayer) return;
+      const layer = document.createElement('div');
+      layer.className = 'definition-marks';
+      layer.setAttribute('aria-hidden', 'true');
+      for (const hit of data.hits) {
+        const mark = document.createElement('span');
+        mark.style.left = hit.left / data.width * 100 + '%';
+        mark.style.top = hit.bottom / data.height * 100 + '%';
+        mark.style.width = (hit.right - hit.left) / data.width * 100 + '%';
+        layer.append(mark);
+      }
+      slot.canvas.after(layer);
+      slot.definitionLayer = layer;
+    }
+
+    function closeDefinitionReminder() {
+      clearTimeout(definitionShowTimer);
+      clearTimeout(definitionHideTimer);
+      definitionShowTimer = definitionHideTimer = null;
+      definitionHover = null;
+      definitionCard?.remove();
+      definitionCard = null;
+    }
+
+    function leaveDefinitionReminder(event) {
+      if (event.relatedTarget instanceof Node && definitionCard?.contains(event.relatedTarget)) return;
+      clearTimeout(definitionShowTimer);
+      if (!definitionCard) closeDefinitionReminder();
+      else if (!definitionCard.contains(document.activeElement)) {
+        clearTimeout(definitionHideTimer);
+        definitionHideTimer = setTimeout(closeDefinitionReminder, PREVIEW_LEAVE_MS);
+      }
+    }
+
+    function showDefinitionReminder(hit, slot) {
+      if (definitionHover !== hit || !slot.canvas.isConnected || previewStack.length) return;
+      const { term, number, excerpt } = hit.definition;
+      const card = document.createElement('aside');
+      card.className = 'link-preview-tooltip definition-reminder';
+      card.setAttribute('aria-label', 'Definition from this PDF');
+      const heading = document.createElement('strong');
+      heading.textContent = term;
+      const quote = document.createElement('p');
+      quote.textContent = excerpt;
+      const source = document.createElement('button');
+      source.type = 'button';
+      source.textContent = 'Go to PDF page ' + number;
+      source.addEventListener('click', () => {
+        closeDefinitionReminder();
+        goToPageNumber(number);
+      });
+      card.append(heading, quote, source);
+      card.addEventListener('mouseenter', () => clearTimeout(definitionHideTimer));
+      card.addEventListener('mouseleave', leaveDefinitionReminder);
+      card.addEventListener('focusout', leaveDefinitionReminder);
+      document.body.append(card);
+      definitionCard = card;
+      const rect = slot.canvas.getBoundingClientRect();
+      const { width, height } = slot.definitionData;
+      positionTooltip(card, {
+        left: rect.left + hit.left / width * rect.width,
+        top: rect.top + hit.top / height * rect.height,
+        bottom: rect.top + hit.bottom / height * rect.height
+      });
+    }
+
+    pagesEl.addEventListener('pointermove', event => {
+      if (event.pointerType === 'touch' || event.buttons) return;
+      const slot = pages[Number(event.target.closest('.page')?.dataset.page) - 1];
+      const data = slot?.definitionData;
+      const overLink = event.target.closest('a, button, input, textarea, [contenteditable]');
+      if (!slot?.definitionLayer || !data?.hits.length || overLink || previewStack.length) {
+        if (overLink) closeDefinitionReminder();
+        else if (definitionHover) leaveDefinitionReminder(event);
+        return;
+      }
+      const rect = slot.canvas.getBoundingClientRect();
+      const x = (event.clientX - rect.left) * data.width / rect.width;
+      const y = (event.clientY - rect.top) * data.height / rect.height;
+      const hit = data.hits.find(box => x >= box.left && x <= box.right && y >= box.top && y <= box.bottom + 2);
+      if (!hit) {
+        if (definitionHover && !definitionHideTimer) leaveDefinitionReminder(event);
+        return;
+      }
+      clearTimeout(definitionHideTimer);
+      definitionHideTimer = null;
+      if (definitionHover === hit) return;
+      closeDefinitionReminder();
+      definitionHover = hit;
+      definitionShowTimer = setTimeout(() => showDefinitionReminder(hit, slot), DEFINITION_DELAY_MS);
+    }, { passive: true });
+    pagesEl.addEventListener('pointerleave', leaveDefinitionReminder);
+    pagesEl.addEventListener('pointerdown', closeDefinitionReminder);
+    mainEl.addEventListener('scroll', closeDefinitionReminder, { passive: true });
+    window.addEventListener('resize', closeDefinitionReminder);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') closeDefinitionReminder();
+    });
 
     // Purpose: Attaches hover handlers to all link annotations in a slot
     function attachLinkHoverHandlers(slot) {
@@ -1492,6 +1583,7 @@ function goToPageNumber(n){
 
   if (slot.paint !== paint || paint.scale !== currentScale) return false;
   await renderPdfAnnotations(slot, page, logicalViewport);
+  if (pdfDoc === doc && slot.paint === paint) paintDefinitionMarks(slot);
   return true;
 }
 
@@ -1888,11 +1980,8 @@ function goToPageNumber(n){
     // Purpose: Loads a PDF from byte array and initializes the viewer
     async function loadPdfBytesArray(buf) {
       hideLinkPreview();
-      definitionRequest++;
-      definitionPanel.hidePopover();
-      definitionTerm.value = '';
-      definitionResults.replaceChildren();
-      definitionStatus.textContent = '';
+      closeDefinitionReminder();
+      const definitionRun = ++definitionIndexRun;
       const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
       const stable = data.slice ? data.slice() : new Uint8Array(data);
       pdfBytes = stable;
@@ -1933,6 +2022,7 @@ function goToPageNumber(n){
       applyReaderLayout();
       mainEl.scrollTop = mainEl.scrollLeft = 0;
       await renderWindowAroundCurrent();
+      void indexDefinitionReminders(doc, definitionRun);
       // Imported notes must not block the first visible page.
       void importPdfComments(doc).catch(err => console.warn('PDF comment import failed', err));
       updatePageInfo();

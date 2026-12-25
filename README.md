@@ -4,7 +4,7 @@
 
 This fork adds:
 - **Link hover preview**: Follow internal PDF references up to three previews deep without leaving your current page.
-- **Definition reminders**: Look up terms in the open PDF without a model or network request.
+- **Definition reminders**: Hover a dotted-underlined term to recall its earlier definition. No model or network request.
 - **Presentation mode**: Click the presentation button to enter fullscreen presentation mode
 
 ---
@@ -43,7 +43,7 @@ Move into the preview and hover a marked internal reference to open another prev
 Zoom retains the point at the center of the reading pane rather than restoring a percentage of total document height. Page layout updates in place, only nearby pages are repainted, and importing existing PDF comments no longer blocks the first page.
 
 ### Definition Reminders
-Press **T** to select text, select a term, and click **Define**. Or click **Define** and type the term. The viewer looks for numbered definitions and phrases such as “we define” in the open PDF, prioritizes earlier pages, and shows excerpts with buttons to open the source pages. Nothing is sent to a model or server. This is a text-layer heuristic: it may miss definitions written in other forms, and scanned PDFs need OCR first.
+Hover a dotted-underlined term while reading. The viewer scans the PDF in the background and marks later uses of terms it finds in definition headings or phrases like “we define … as” and “is called …”. The reminder shows an excerpt from the paper and a button to open the source page. Nothing is sent to a model or server. Detection depends on the wording and PDF text extraction, so not every definition or mention will be marked.
 
 ### Presentation Mode
 Click the presentation button (bottom left) to enter fullscreen presentation mode. Pages are scaled to fit the screen. Press Escape or click the button again to exit.

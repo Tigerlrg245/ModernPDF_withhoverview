@@ -807,31 +807,29 @@
 }
 .link-preview-back { margin: 4px 8px; }
 
-#definitionButton { width: 100%; font-size: 0.8125rem; }
-#definitionPanel {
-  position: fixed;
-  inset: auto;
-  margin: 0;
-  width: min(27rem, calc(100vw - 24px));
-  max-height: min(66vh, calc(100vh - 24px));
-  box-sizing: border-box;
-  padding: 12px;
-  border: 1px solid #ccc;
-  border-radius: 6px;
-  box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
-  color: #222;
-  background: #fff;
-  font: 0.875rem/1.45 var(--font-sans);
-  overflow: auto;
-  overscroll-behavior: contain;
+.definition-marks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
 }
-#definitionForm label { display: block; font-weight: 600; margin-bottom: 4px; }
-.definition-query { display: flex; gap: 6px; }
-#definitionTerm { flex: 1; min-width: 0; font: inherit; padding: 4px 6px; }
-#definitionStatus { margin: 8px 0 0; }
-#definitionResults { padding: 0; margin: 0; list-style: none; }
-#definitionResults li { border-top: 1px solid #ddd; margin-top: 10px; padding-top: 8px; }
-#definitionResults p { margin: 0 0 4px; overflow-wrap: anywhere; }
+
+.definition-marks span {
+  position: absolute;
+  border-top: 1px dotted #3367a5;
+}
+
+.definition-reminder {
+  max-width: min(25rem, calc(100vw - 24px));
+  padding: 10px 12px;
+  color: #222;
+  font: 0.875rem/1.45 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+
+.definition-reminder p { margin: 4px 0 8px; }
+
+@media print { .definition-marks, .definition-reminder { display: none; } }
 
 .link-preview-caption {
   padding: 8px 12px;
@@ -1207,7 +1205,6 @@
           </div>
         </div>
 
-        <button type="button" class="nav-btn span-2" id="definitionButton" popovertarget="definitionPanel" aria-controls="definitionPanel" aria-expanded="false" title="Select a term or type it to find its definition in this PDF">Define</button>
         <div class="toolbar-sep" aria-hidden="true"></div>
 
         <div id="infoGroup" class="info-group">
@@ -1342,17 +1339,6 @@
 
   <script src="lib/pdf.min.js"></script>
   <script src="lib/pdf-lib.min.js"></script>
-  <section id="definitionPanel" popover aria-label="Find a definition in this PDF">
-    <form id="definitionForm">
-      <label for="definitionTerm">Term in this PDF</label>
-      <div class="definition-query">
-        <input type="search" id="definitionTerm" maxlength="100" autocomplete="off" />
-        <button type="submit">Look up</button>
-      </div>
-    </form>
-    <p id="definitionStatus" role="status"></p>
-    <ul id="definitionResults"></ul>
-  </section>
   <script src="viewer.js"></script>
   <div id="printContainer"></div>
 
