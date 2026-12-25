@@ -727,28 +727,67 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           !/^(?:this|that|such|one|given|the|it|any|each|every|some|we|let|there)\b|\b(?:is|are|was|were|be|and|or|of\s+the)$/i.test(key));
     }
 
-    function notationDefinitions(first, passage, previous) {
-      const found = [];
-      for (const match of first.matchAll(functionApps)) {
+    function notationOnLine(lines, index) {
+      const line = lines[index];
+      const scripts = [];
+      for (const part of line.parts) {
+        const symbol = part.text.match(/([\p{Lu}ℙℚℝℰ𝔼])$/u)?.[1];
+        if (!symbol) continue;
+        let best;
+        for (let j = index + 1; j < lines.length && lines[j].y <= part.y + part.size * 0.43; j++) {
+          for (const script of lines[j].parts) {
+            const drop = script.y - part.y;
+            const gap = script.x - part.right;
+            const ratio = script.size / part.size;
+            const value = script.text.replace(/\s+/g, '');
+            if (drop < part.size * 0.08 || drop > part.size * 0.43 || ratio < 0.49 || ratio > 0.84 ||
+                gap < -part.size * 0.28 || gap > part.size * 0.18 ||
+                !/^[\p{L}\p{N}′']{1,5}(?:[,;][\p{L}\p{N}′']{1,5}){0,2}$/u.test(value)) continue;
+            const score = Math.abs(gap) + Math.abs(drop - part.size * 0.16);
+            if (!best || score < best.score) best = { script, value, score };
+          }
+        }
+        if (!best) continue;
+        const start = part.end - symbol.length, end = part.end;
+        const [baseBox] = definitionBoxes(line, start, end);
+        if (!baseBox) continue;
+        const term = `${symbol}_{${best.value}}`;
+        scripts.push({ term, key: notationKey(term), start, end, firstUse: true,
+          boxes: [{ ...baseBox, right: Math.max(baseBox.right, best.script.right),
+            bottom: Math.max(baseBox.bottom, best.script.bottom) }] });
+      }
+      const functions = [];
+      for (const match of line.text.matchAll(functionApps)) {
+        const start = match.index, end = start + match[0].length;
+        if (scripts.some(script => script.start < end && script.end > start)) continue;
+        const beforeArgs = match[0].slice(0, match[0].indexOf('('));
+        const name = beforeArgs.trimEnd();
+        const singleSymbol = /^\p{L}\p{M}*$/u.test(name);
+        // Don't turn prose like "Let (S_n)" or "Exercise (...)" into a call.
+        if ((!singleSymbol && name !== beforeArgs) || /^(?:let|then|where|and|for|with|case|eq|exercise|figure|lemma)$/i.test(name)) continue;
         const term = match[0].replace(/\s+/g, '');
         const key = notationKey(term);
-        if (!functionSignature.test(key.slice(1))) continue;
-        const before = first.slice(0, match.index).trimEnd();
-        const after = passage.slice(match.index + match[0].length).trimStart();
-        const introduced = /\b(?:(?:we\s+)?(?:define|write|set|put)|let|where|denoted\s+by|given\s+by|denote\s+(?:it|this)\s+by)\s*$/i.test(before);
-        const previousIntroduces = !before && /\b(?:define|write|set|put|let|where|denoted\s+by|given\s+by|defined\s+as|is)\s*:?\s*$/i.test(previous);
-        const explicit = /^(?:[:≔≜]\s*=|[≔≜]|=\s*:|(?:is\s+)?defined\s+(?:as|by)\b)/i.test(after);
-        const equality = /^=(?!=)/.test(after);
-        const proseDefinition = /^(?:be\b|denotes\b|means\b|is\s+(?:the|an?|defined)\b)/i.test(after);
-        // A display starting with f(x) = … is a candidate, not proof it's a
-        // definition. Never learn from an arbitrary equality inside prose.
-        const isolated = /^(?:\([\d.]+\)\s*)?$/.test(before);
-        const display = equality && isolated;
-        const signaled = explicit || (introduced || previousIntroduces) && (equality || proseDefinition) ||
-          /\b(?:denoted\s+by|denote\s+(?:it|this)\s+by)\s*$/i.test(before) || proseDefinition;
-        if (signaled || display) found.push({ term, key, isolated, strength: signaled ? 2 : 0 });
+        const firstUse = singleSymbol && functionSignature.test(key.slice(1)) &&
+          !(name !== beforeArgs && /^(?:a|i)$/i.test(name));
+        functions.push({ term, key, start, end, firstUse, boxes: definitionBoxes(line, start, end) });
       }
-      return found;
+      return [...scripts, ...functions];
+    }
+
+    function notationOrigin(entry, line, continuation, previous) {
+      const before = line.slice(0, entry.start).trimEnd();
+      const after = (line.slice(entry.end) + ' ' + continuation).trimStart();
+      const isolated = /^(?:\([\d.]+\)\s*)?$/.test(before);
+      const binding = /\b(?:define|set|put|let)\s*$/i;
+      const named = /\b(?:denoted\s+by|denote\s+(?:it|this)\s+by)\s*$/i;
+      const signature = entry.key.includes('_{') || functionSignature.test(entry.key.slice(1));
+      const definition = signature && (
+        /^(?::\s*=|[≔≜]|=\s*:|(?:is\s+)?defined\s+(?:as|by)\b|denotes\b|means\b)/i.test(after) ||
+        (binding.test(before) || isolated && binding.test(previous.replace(/:\s*$/, ''))) && /^=(?!=)/.test(after) ||
+        named.test(before)
+      );
+      return definition || entry.firstUse ? { term: entry.term, key: entry.key, isolated,
+        strength: definition ? 2 : 0 } : null;
     }
 
     function definitionBoxes(line, start, end) {
@@ -779,13 +818,10 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         const startOfLineHits = hits.length;
-        const notationRanges = [];
-        for (const match of line.text.matchAll(functionApps)) {
-          const definition = glossary.get(notationKey(match[0]));
-          if (!definition) continue;
-          const start = match.index, end = start + match[0].length;
-          notationRanges.push({ start, end });
-          for (const box of definitionBoxes(line, start, end)) hits.push({ ...box, definition });
+        const notation = notationOnLine(lines, i);
+        for (const entry of notation) {
+          const definition = glossary.get(entry.key);
+          if (definition) for (const box of entry.boxes) hits.push({ ...box, definition });
         }
         // Match longest terms first without treating punctuation as whitespace.
         const words = [...line.text.matchAll(termWords)];
@@ -802,7 +838,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           if (!match) continue;
           const last = words[match.end];
           const end = last.index + last[0].length;
-          if (notationRanges.some(range => range.start < end && range.end > words[start].index)) continue;
+          if (notation.some(range => range.start < end && range.end > words[start].index)) continue;
           for (const box of definitionBoxes(line, words[start].index, end)) {
             hits.push({ ...box, definition: match.definition });
           }
@@ -826,7 +862,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           ? normalizeDefinitionText(previousLine.text) : '';
         const found = [
           ...definedTerms(first, passage).map(entry => ({ ...entry, strength: formal ? 2 : 1 })),
-          ...notationDefinitions(first, passage, previous)
+          ...notation.map(entry => notationOrigin(entry, line.text, excerpt.slice(1).join(' '), previous)).filter(Boolean)
         ];
         if (!found.length) continue;
         const introduced = new Set();
@@ -834,11 +870,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           const prior = glossary.get(entry.key);
           if (!prior || entry.strength > prior.strength) {
             const context = entry.key.startsWith('@') && previous ? previous + '\n' + passage : passage;
-            const cropLines = entry.isolated ? [line] : sourceLines;
+            const cropLines = entry.isolated ? [line] : [...sourceLines];
+            if (!entry.strength && /[\p{L}]{4}\s+[\p{L}]{3}/u.test(previous) &&
+                Math.abs(previousLine.left - line.left) < 55 && !STATEMENT.test(previous)) cropLines.unshift(previousLine);
             const bounds = {
               left: Math.min(...cropLines.map(row => row.left)) - 10,
               right: Math.max(...cropLines.map(row => row.right)) + 10,
-              top: line.top - (entry.isolated ? 7 : 4),
+              top: Math.min(...cropLines.map(row => row.top)) - (entry.isolated ? 7 : 4),
               bottom: Math.max(...cropLines.map(row => row.bottom)) + (entry.isolated ? 13 : 5)
             };
             glossary.set(entry.key, { ...entry, number, bounds,
@@ -920,7 +958,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       if (definitionHover !== hit || !slot.canvas.isConnected || previewStack.length) return;
       const doc = pdfDoc;
       const { term, number, bounds, excerpt, strength } = hit.definition;
-      const caption = strength ? 'Definition' : 'Earlier equation';
+      const caption = strength === 2 ? 'Definition' : strength === 1 ? 'Possible definition' : 'First use found';
       const card = document.createElement('aside');
       card.className = 'link-preview-tooltip definition-reminder';
       card.setAttribute('aria-label', `${caption} of ${term} in this PDF`);
