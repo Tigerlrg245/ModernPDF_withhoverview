@@ -138,13 +138,12 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         }
         (async () => {
           try {
-            const explicitDest = await pdfDoc.getDestination(dest);
-            if (!explicitDest) {
-              return;
-            }
+            const doc = pdfDoc;
+            const explicitDest = typeof dest === 'string' ? await doc.getDestination(dest) : dest;
+            if (!Array.isArray(explicitDest)) return;
             const ref = explicitDest[0];
-            const pageIndex = await pdfDoc.getPageIndex(ref);
-            goToPageNumber(pageIndex + 1);
+            const pageIndex = Number.isInteger(ref) ? ref : await doc.getPageIndex(ref);
+            if (pdfDoc === doc) goToPageNumber(pageIndex + 1);
           } catch (err) {
             console.warn('Failed to follow destination', err);
           }
@@ -172,43 +171,82 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       const key = name.toLowerCase().replace(/\.$/, '');
       return statementTypes[key] || key;
     };
-    let linkPreviewTooltip;
-    let linkPreviewShowTimer;
-    let linkPreviewHideTimer;
-    let activePreview;
+    const PREVIEW_DEPTH = 3;
+    const previewStack = [];
     const previewLines = new WeakMap();
+    const previewLinks = new WeakMap();
+    let linkPreviewHideTimer;
+    let restoringPreviewFocus = false;
 
-    function ensureLinkPreviewTooltip() {
-      if (linkPreviewTooltip) return linkPreviewTooltip;
-      linkPreviewTooltip = document.createElement('div');
-      linkPreviewTooltip.className = 'link-preview-tooltip';
-      linkPreviewTooltip.hidden = true;
-      linkPreviewTooltip.addEventListener('mouseenter', () => clearTimeout(linkPreviewHideTimer));
-      linkPreviewTooltip.addEventListener('mouseleave', event => {
-        if (!activePreview?.element.contains(event.relatedTarget)) schedulePreviewHide();
-      });
-      document.body.appendChild(linkPreviewTooltip);
-      return linkPreviewTooltip;
+    function previewIsLive(request) {
+      return previewStack[request.depth] === request && pdfDoc === request.doc && request.element.isConnected;
     }
 
-    function hideLinkPreview() {
-      clearTimeout(linkPreviewShowTimer);
+    function closePreviewsFrom(depth) {
       clearTimeout(linkPreviewHideTimer);
-      const renderTask = activePreview?.renderTask;
-      activePreview = null;
-      renderTask?.cancel();
-      if (linkPreviewTooltip) {
-        linkPreviewTooltip.hidden = true;
-        linkPreviewTooltip.replaceChildren();
+      for (const request of previewStack.splice(depth).reverse()) {
+        clearTimeout(request.showTimer);
+        request.renderTask?.cancel();
+        request.tooltip?.remove();
+        request.element.removeAttribute('aria-expanded');
       }
     }
 
-    function schedulePreviewHide() {
-      clearTimeout(linkPreviewHideTimer);
-      linkPreviewHideTimer = setTimeout(hideLinkPreview, PREVIEW_LEAVE_MS);
+    function hideLinkPreview() {
+      closePreviewsFrom(0);
     }
 
-    function positionTooltip(tooltip, linkRect) {
+    function previewContains(node) {
+      return node instanceof Node && previewStack.some(({ element, tooltip }) =>
+        element.contains(node) || tooltip?.contains(node));
+    }
+
+    function schedulePreviewHide(event) {
+      if (previewContains(event.relatedTarget)) return;
+      clearTimeout(linkPreviewHideTimer);
+      linkPreviewHideTimer = setTimeout(() => {
+        if (!previewContains(document.activeElement)) hideLinkPreview();
+      }, PREVIEW_LEAVE_MS);
+    }
+
+    function createPreviewTooltip(request) {
+      const tooltip = document.createElement('div');
+      tooltip.className = 'link-preview-tooltip';
+      tooltip.style.zIndex = 300 + request.depth;
+      tooltip.setAttribute('role', 'region');
+      tooltip.setAttribute('aria-label', `Reference preview, level ${request.depth + 1}`);
+      tooltip.addEventListener('mouseenter', () => clearTimeout(linkPreviewHideTimer));
+      tooltip.addEventListener('focusin', () => clearTimeout(linkPreviewHideTimer));
+      tooltip.addEventListener('mouseleave', schedulePreviewHide);
+      tooltip.addEventListener('focusout', schedulePreviewHide);
+      tooltip.addEventListener('scroll', () => {
+        if (previewStack.length > request.depth + 1) closePreviewsFrom(request.depth + 1);
+      }, { passive: true });
+      document.body.appendChild(tooltip);
+      request.tooltip = tooltip;
+      request.element.setAttribute('aria-expanded', 'true');
+      return tooltip;
+    }
+
+    function positionTooltip(tooltip, linkRect, parent) {
+      if (parent) {
+        const parentRect = parent.getBoundingClientRect();
+        const leftSpace = parentRect.left - PREVIEW_EDGE - PREVIEW_GAP;
+        const rightSpace = window.innerWidth - parentRect.right - PREVIEW_EDGE - PREVIEW_GAP;
+        const toRight = rightSpace >= leftSpace;
+        const available = Math.max(leftSpace, rightSpace);
+        tooltip.style.maxHeight = `${Math.max(1, window.innerHeight * 0.68)}px`;
+        const rect = tooltip.getBoundingClientRect();
+        // Cascade with an exposed parent edge when a side-by-side layout cannot fit.
+        const indent = Math.min(28, window.innerWidth * 0.065);
+        const x = available >= rect.width
+          ? (toRight ? parentRect.right + PREVIEW_GAP : parentRect.left - PREVIEW_GAP - rect.width)
+          : (parentRect.left < window.innerWidth / 2 ? parentRect.left + indent : parentRect.right - rect.width - indent);
+        tooltip.style.left = `${Math.max(PREVIEW_EDGE, Math.min(x, window.innerWidth - rect.width - PREVIEW_EDGE))}px`;
+        const y = available >= rect.width ? linkRect.top : Math.max(linkRect.bottom + PREVIEW_GAP, parentRect.top + indent);
+        tooltip.style.top = `${Math.max(PREVIEW_EDGE, Math.min(y, window.innerHeight - rect.height - PREVIEW_EDGE))}px`;
+        return;
+      }
       const below = window.innerHeight - linkRect.bottom - PREVIEW_EDGE - PREVIEW_GAP;
       const above = linkRect.top - PREVIEW_EDGE - PREVIEW_GAP;
       const wanted = Math.min(tooltip.scrollHeight + 2, window.innerHeight * 0.68);
@@ -395,7 +433,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const displayScale = Math.min(cssScale / scale, maxWidth / width);
         canvas.style.width = `${width * displayScale}px`;
         canvas.style.height = `${height * displayScale}px`;
-        return canvas;
+        return { image: canvas, offsetX: 0, offsetY: 0, displayScale };
       }
       const pad = Math.ceil(10 * scale);
       left = Math.max(0, left - pad);
@@ -409,7 +447,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       cropped.style.width = `${cropWidth * displayScale}px`;
       cropped.style.height = `${cropHeight * displayScale}px`;
       cropped.getContext('2d').drawImage(canvas, left, top, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight);
-      return cropped;
+      return { image: cropped, offsetX: left, offsetY: top, displayScale };
     }
 
     function destinationPoint(viewport, pageView, dest) {
@@ -423,12 +461,19 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
     }
 
     function showPreviewContent(tooltip, request, ...children) {
-      if (activePreview !== request || pdfDoc !== request.doc || !request.element.isConnected) return;
+      if (!previewIsLive(request)) return;
+      if (request.depth > 0) {
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'link-preview-back';
+        back.textContent = 'Back one preview';
+        back.addEventListener('click', () => dismissPreview(request));
+        children.unshift(back);
+      }
       tooltip.replaceChildren(...children);
       tooltip.scrollTop = 0;
       tooltip.style.maxHeight = 'none';
-      tooltip.hidden = false;
-      positionTooltip(tooltip, request.element.getBoundingClientRect());
+      positionTooltip(tooltip, request.element.getBoundingClientRect(), previewStack[request.depth - 1]?.tooltip);
     }
 
     function previewNotice(text, className = 'link-preview-loading') {
@@ -438,8 +483,40 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       return notice;
     }
 
+    function previewImage(request, base, crop, image, annotations) {
+      const frame = document.createElement('div');
+      frame.className = 'link-preview-image';
+      frame.append(image);
+      for (const { rect, dest } of annotations) {
+        if (!rect || !(typeof dest === 'string' || Array.isArray(dest))) continue;
+        const [x1, y1, x2, y2] = base.convertToViewportRectangle(rect);
+        const left = Math.max(0, (Math.min(x1, x2) - crop.left) * crop.scale - crop.offsetX);
+        const top = Math.max(0, (Math.min(y1, y2) - crop.top) * crop.scale - crop.offsetY);
+        const right = Math.min(image.width, (Math.max(x1, x2) - crop.left) * crop.scale - crop.offsetX);
+        const bottom = Math.min(image.height, (Math.max(y1, y2) - crop.top) * crop.scale - crop.offsetY);
+        if (right - left < 1 || bottom - top < 1) continue;
+        const link = document.createElement('a');
+        link.href = '#';
+        link.className = 'link-preview-hotspot';
+        link.setAttribute('aria-label', typeof dest === 'string' ? `PDF reference: ${dest}` : 'PDF reference');
+        link.title = request.depth + 1 < PREVIEW_DEPTH ? 'Preview reference · click to jump' : 'Jump to reference';
+        for (const [key, value] of Object.entries({ left, top, width: right - left, height: bottom - top })) {
+          link.style[key] = `${value * crop.displayScale}px`;
+        }
+        link.addEventListener('click', event => {
+          event.preventDefault();
+          hideLinkPreview();
+          annotationLinkService.navigateTo(dest);
+        });
+        if (request.depth + 1 < PREVIEW_DEPTH) bindLinkPreview(link, request, dest);
+        frame.append(link);
+      }
+      return frame;
+    }
+
     async function showInternalLinkPreview(dest, request) {
-      const tooltip = ensureLinkPreviewTooltip();
+      if (!previewIsLive(request)) return;
+      const tooltip = createPreviewTooltip(request);
       const { doc } = request;
       showPreviewContent(tooltip, request, previewNotice('Loading preview…'));
       try {
@@ -448,13 +525,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const ref = explicitDest[0];
         const index = Number.isInteger(ref) ? ref : await doc.getPageIndex(ref);
         const page = await doc.getPage(index + 1);
-        if (activePreview !== request || pdfDoc !== doc) return;
+        if (!previewIsLive(request)) return;
 
         const base = page.getViewport({ scale: 1 });
         const point = destinationPoint(base, page.view, explicitDest);
-        if (!previewLines.has(page)) previewLines.set(page, readPreviewLines(page, base).catch(() => []));
-        const lines = await previewLines.get(page);
-        if (activePreview !== request || pdfDoc !== doc || !request.element.isConnected) return;
+        if (!previewLines.has(page)) previewLines.set(page, readPreviewLines(page, base).catch(() => null));
+        const lines = await previewLines.get(page) || [];
+        if (!previewIsLive(request)) return;
         const statement = findStatement(lines, point, dest);
         const targetTop = statement ? statement.heading.top - 5 : point ? point.y - 18 : 0;
         const contextTop = Math.max(0, Math.min(base.height - 35, targetTop));
@@ -467,7 +544,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const top = Math.max(0, bounds.top);
         const width = Math.min(base.width, bounds.right) - left;
         const height = Math.min(base.height, bounds.bottom) - top;
-        const maxWidth = Math.min(PREVIEW_MAX_WIDTH, window.innerWidth - PREVIEW_EDGE * 2 - 4);
+        const maxWidth = Math.min(PREVIEW_MAX_WIDTH, window.innerWidth - PREVIEW_EDGE * 2 - 20);
         const cssScale = Math.min(PREVIEW_MAX_SCALE, maxWidth / (display?.figure ? width * 0.76 : width));
         if (!(width > 0 && height > 0 && cssScale > 0)) throw new Error('Empty PDF preview');
         const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
@@ -486,57 +563,235 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         });
         await request.renderTask.promise;
         request.renderTask = null;
-        const image = display?.figure ? trimFigureInk(canvas, scale, cssScale, maxWidth) : canvas;
+        if (!previewIsLive(request)) return;
+        if (!previewLinks.has(page)) {
+          previewLinks.set(page, page.getAnnotations({ intent: 'display' }).catch(() => []));
+        }
+        const annotations = await previewLinks.get(page);
+        if (!previewIsLive(request)) return;
+        const { image, offsetX, offsetY, displayScale } = display?.figure
+          ? trimFigureInk(canvas, scale, cssScale, maxWidth)
+          : { image: canvas, offsetX: 0, offsetY: 0, displayScale: cssScale / scale };
         image.setAttribute('role', 'img');
         image.setAttribute('aria-label', statement?.bounds ? 'Rendered PDF statement' :
           display ? 'Rendered PDF figure or equation' : 'Rendered PDF context');
-        const children = framed ? [image] :
-          [previewNotice('Context preview', 'link-preview-caption'), image];
+        const frame = previewImage(request, base, { left, top, scale, offsetX, offsetY, displayScale }, image, annotations);
+        const children = framed ? [frame] :
+          [previewNotice('Context preview', 'link-preview-caption'), frame];
         showPreviewContent(tooltip, request, ...children);
       } catch (err) {
-        if (activePreview !== request || pdfDoc !== doc) return;
+        if (!previewIsLive(request)) return;
         console.warn('Failed to render link preview:', err);
         showPreviewContent(tooltip, request, previewNotice('Preview unavailable'));
       }
     }
 
-    function bindLinkPreview(element) {
+    function bindLinkPreview(element, parent, nestedDest) {
       if (element.dataset.hoverBound) return;
       element.dataset.hoverBound = '1';
+      const depth = parent ? parent.depth + 1 : 0;
       const show = () => {
+        if (restoringPreviewFocus || (parent && !previewIsLive(parent))) return;
         clearTimeout(linkPreviewHideTimer);
-        if (activePreview?.element === element) return;
-        hideLinkPreview();
-        const link = getLinkDestination(element);
+        if (previewStack[depth]?.element === element) return;
+        const link = parent ? { type: 'internal', dest: nestedDest } : getLinkDestination(element);
         if (!pdfDoc || link?.type !== 'internal') return;
-        const request = { element, doc: pdfDoc, renderTask: null };
-        activePreview = request;
-        linkPreviewShowTimer = setTimeout(() => showInternalLinkPreview(link.dest, request), PREVIEW_DELAY_MS);
+        closePreviewsFrom(depth);
+        const request = { element, doc: pdfDoc, depth, dest: link.dest };
+        previewStack.push(request);
+        request.showTimer = setTimeout(() => showInternalLinkPreview(request.dest, request), PREVIEW_DELAY_MS);
       };
       element.addEventListener('mouseenter', show);
       element.addEventListener('focus', () => { if (element.matches(':focus-visible')) show(); });
-      const leave = () => {
-        if (activePreview?.element !== element) return;
-        clearTimeout(linkPreviewShowTimer);
-        if (linkPreviewTooltip?.hidden === false) schedulePreviewHide();
-        else hideLinkPreview();
+      const leave = event => {
+        const request = previewStack[depth];
+        if (request?.element !== element) return;
+        if (!request.tooltip && document.activeElement !== element && !element.matches(':hover')) closePreviewsFrom(depth);
+        else schedulePreviewHide(event);
       };
       element.addEventListener('mouseleave', leave);
       element.addEventListener('blur', leave);
       element.addEventListener('click', hideLinkPreview, { capture: true });
+      element.addEventListener('keydown', event => {
+        if (event.key !== 'ArrowRight' || event.altKey || event.ctrlKey || event.metaKey) return;
+        const first = previewStack[depth]?.element === element && previewStack[depth].tooltip?.querySelector('a');
+        if (first) {
+          event.preventDefault();
+          event.stopPropagation();
+          first.focus({ preventScroll: true });
+        }
+      });
     }
 
     mainEl.addEventListener('scroll', hideLinkPreview, { passive: true });
     window.addEventListener('resize', hideLinkPreview);
-    document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && activePreview) hideLinkPreview();
+    function dismissPreview({ element, tooltip, depth }) {
+      const restoreFocus = tooltip?.contains(document.activeElement);
+      closePreviewsFrom(depth);
+      if (restoreFocus) {
+        restoringPreviewFocus = true;
+        try { element.focus({ preventScroll: true }); } finally { restoringPreviewFocus = false; }
+      }
+    }
+    document.addEventListener('pointerdown', event => {
+      if (previewStack.length && !previewContains(event.target)) hideLinkPreview();
     });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && previewStack.length) dismissPreview(previewStack.at(-1));
+    });
+
+    // Definition reminders use the same PDF.js line cache as reference previews.
+    const definitionButton = el('definitionButton');
+    const definitionPanel = el('definitionPanel');
+    const definitionTerm = el('definitionTerm');
+    const definitionResults = el('definitionResults');
+    const definitionStatus = el('definitionStatus');
+    let definitionRequest = 0;
+    let selectedDefinitionTerm = '';
+    const normalizeTerm = text => text.normalize('NFKC').replace(/\s+/g, ' ').trim();
+
+    function definitionSelection() {
+      const selection = window.getSelection();
+      const term = normalizeTerm(selection?.toString() || '');
+      return term.length <= 100 && pagesEl.contains(selection?.anchorNode) &&
+        pagesEl.contains(selection?.focusNode) ? term : '';
+    }
+
+    definitionButton.addEventListener('pointerdown', () => { selectedDefinitionTerm = definitionSelection(); });
+    definitionButton.addEventListener('click', event => {
+      event.preventDefault();
+      if (definitionPanel.matches(':popover-open')) {
+        definitionPanel.hidePopover();
+        return;
+      }
+      hideLinkPreview();
+      const term = definitionSelection() || (event.detail ? selectedDefinitionTerm : '');
+      selectedDefinitionTerm = '';
+      if (term) definitionTerm.value = term;
+      definitionPanel.showPopover({ source: definitionButton });
+      positionDefinitionPanel();
+      definitionTerm.focus();
+      if (term) lookupDefinition();
+      else definitionTerm.select();
+    });
+    definitionPanel.addEventListener('toggle', event => {
+      definitionButton.setAttribute('aria-expanded', String(event.newState === 'open'));
+      if (event.newState === 'closed') {
+        definitionRequest++;
+        definitionStatus.textContent = '';
+        definitionResults.replaceChildren();
+      }
+    });
+    function positionDefinitionPanel() {
+      if (!definitionPanel.matches(':popover-open')) return;
+      const anchor = definitionButton.getBoundingClientRect();
+      const rect = definitionPanel.getBoundingClientRect();
+      definitionPanel.style.left = `${Math.max(12, Math.min(anchor.right + 8, innerWidth - rect.width - 12))}px`;
+      // Keep a stable top while results arrive and the panel grows.
+      definitionPanel.style.top = `${Math.max(12, Math.min(anchor.top, innerHeight * 0.29))}px`;
+    }
+    window.addEventListener('resize', positionDefinitionPanel);
+    el('definitionForm').addEventListener('submit', event => {
+      event.preventDefault();
+      lookupDefinition();
+    });
+
+    function definitionMatches(lines, term) {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const token = `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`;
+      const named = new RegExp(token, 'iu');
+      const explicit = /^(?:Definition|Def\.)\s*(?:[A-Z]?\d+(?:\.\d+)*\b|[:.(]|$)/i;
+      const cue = new RegExp(`(?:\\b(?:we\\s+define|we\\s+call|we\\s+say|called|known\\s+as|referred\\s+to\\s+as|define)\\b[^.!?;]{0,90}${token}|${token}[^.!?;]{0,45}\\b(?:is|are)\\s+(?:defined\\b|called\\b)|${token}\\s+(?:if\\s+and\\s+only\\s+if|means)\\b)`, 'iu');
+      const introductory = new RegExp(`^(?:(?:a|an)\\s+)?${token}\\s+is\\s+(?:a|an)\\s+`, 'iu');
+      const results = [];
+      const near = (a, b) => b && b.top - a.bottom < 12 && Math.abs(b.left - a.left) < 55;
+      for (let i = 0; i < lines.length; i++) {
+        const a = lines[i];
+        const b = lines[i + 1];
+        const c = lines[i + 2];
+        const hasNext = near(a, b) && !STATEMENT.test(b.text);
+        const first = normalizeTerm(a.text);
+        const second = hasNext ? normalizeTerm(b.text) : '';
+        const pair = `${first} ${second}`.trim();
+        const formal = explicit.test(first) && named.test(pair);
+        const signaled = cue.test(first) || (hasNext && cue.test(pair) && !cue.test(second));
+        if (!formal && !signaled && !introductory.test(pair)) continue;
+        const extra = hasNext && near(b, c) && !STATEMENT.test(c.text) && !PROOF.test(c.text)
+          ? ` ${normalizeTerm(c.text)}` : '';
+        const excerpt = pair + extra;
+        results.push({ excerpt: excerpt.length > 480 ? `${excerpt.slice(0, 479)}…` : excerpt,
+          strength: formal ? 2 : signaled ? 1 : 0 });
+        if (hasNext && named.test(second)) i++;
+      }
+      return results;
+    }
+
+    async function lookupDefinition() {
+      const id = ++definitionRequest;
+      const doc = pdfDoc;
+      const term = normalizeTerm(definitionTerm.value);
+      definitionResults.replaceChildren();
+      if (!doc || !term) {
+        definitionStatus.textContent = doc ? 'Select or type a term to look it up.' : 'Open a PDF to look up a term.';
+        return;
+      }
+      definitionStatus.textContent = 'Looking for definitions in this PDF…';
+      const here = currentPageIndex + 1;
+      const live = () => id === definitionRequest && doc === pdfDoc && definitionPanel.matches(':popover-open');
+      const hits = [];
+      let unreadable = 0;
+      let hasText = false;
+      for (let number = 1; number <= doc.numPages && live(); number++) {
+        if (number % 12 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (!live()) return;
+        }
+        try {
+          const page = await doc.getPage(number);
+          if (!live()) return;
+          if (!previewLines.has(page)) {
+            previewLines.set(page, readPreviewLines(page, page.getViewport({ scale: 1 })).catch(() => null));
+          }
+          const lines = await previewLines.get(page);
+          if (!live()) return;
+          if (!lines) { unreadable++; continue; }
+          hasText ||= lines.length > 0;
+          for (const match of definitionMatches(lines, term)) hits.push({ ...match, number });
+        } catch (error) {
+          unreadable++;
+        }
+      }
+      if (!live()) return;
+      const seen = new Set();
+      const best = hits.sort((a, b) => Number(a.number > here) - Number(b.number > here) ||
+        b.strength - a.strength || Math.abs(a.number - here) - Math.abs(b.number - here))
+        .filter(hit => !seen.has(hit.excerpt) && seen.add(hit.excerpt)).slice(0, 6);
+      definitionStatus.textContent = best.length ? 'Possible definitions · excerpts from this PDF' :
+        !hasText ? 'No readable text found. Scanned pages need OCR first.' :
+          'No definition found. Try the singular form or the paper’s exact wording.';
+      if (unreadable) definitionStatus.textContent += ` Could not read ${unreadable} page(s).`;
+      for (const hit of best) {
+        const item = document.createElement('li');
+        const quote = document.createElement('p');
+        quote.textContent = hit.excerpt;
+        const source = document.createElement('button');
+        source.type = 'button';
+        source.textContent = `Go to PDF page ${hit.number}`;
+        source.addEventListener('click', () => {
+          if (pdfDoc !== doc) return;
+          definitionPanel.hidePopover();
+          goToPageNumber(hit.number);
+        });
+        item.append(quote, source);
+        definitionResults.append(item);
+      }
+    }
 
     // Purpose: Attaches hover handlers to all link annotations in a slot
     function attachLinkHoverHandlers(slot) {
       if (!slot.pdfLayer) return;
 
-      slot.pdfLayer.querySelectorAll('.linkAnnotation a').forEach(bindLinkPreview);
+      slot.pdfLayer.querySelectorAll('.linkAnnotation a').forEach(link => bindLinkPreview(link));
     }
 
     // Purpose: Extracts destination info from a link element
@@ -1633,6 +1888,11 @@ function goToPageNumber(n){
     // Purpose: Loads a PDF from byte array and initializes the viewer
     async function loadPdfBytesArray(buf) {
       hideLinkPreview();
+      definitionRequest++;
+      definitionPanel.hidePopover();
+      definitionTerm.value = '';
+      definitionResults.replaceChildren();
+      definitionStatus.textContent = '';
       const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
       const stable = data.slice ? data.slice() : new Uint8Array(data);
       pdfBytes = stable;

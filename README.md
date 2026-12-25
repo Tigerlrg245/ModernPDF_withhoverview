@@ -3,7 +3,8 @@
 **This project is a fork of [Kevin Bryan's ModernPDF](https://github.com/kevincure/ModernPDF).** All credit for the core PDF viewer and annotation functionality goes to Kevin Bryan. You can find more of his projects at http://www.kevinbryanecon.com/tools.html.
 
 This fork adds:
-- **Link hover preview**: Hover over internal links (footnotes, equation references, cross-references) to see a rendered preview of the destination content
+- **Link hover preview**: Follow internal PDF references up to three previews deep without leaving your current page.
+- **Definition reminders**: Look up terms in the open PDF without a model or network request.
 - **Presentation mode**: Click the presentation button to enter fullscreen presentation mode
 
 ---
@@ -37,9 +38,12 @@ ModernPDF is an ultralightweight PDF reader that supports just enough annotation
 ### Link Hover Preview
 Hover over an internal link to preview its destination without moving the current page. The preview renders the original PDF at up to 840 CSS pixels wide and strips the page margins when it can identify a numbered statement. For a proposition, theorem, or example with a recognizable ending, it crops to the statement instead of displaying a fixed slice of the page. Numbered display equations and figures with captions below them can get dedicated crops too. Ambiguous layouts show a labeled **Context preview**.
 
-Move the pointer into a long preview to scroll it without scrolling the document. Move away or press **Esc** to close it. Clicking a PDF link still follows the link. The change is contained in the viewer; this fork retains upstream PDF-opening and interception behavior.
+Move into the preview and hover a marked internal reference to open another preview. The first preview counts as level one; the stack stops at three. In long previews you can scroll without moving the document. Move out of the stack to dismiss it, or use **Esc** or **Back one preview** to unwind it. With a link focused, **Right Arrow** moves into the first link in its preview once it appears. Clicking a reference still jumps to its destination. Only actual internal PDF links are interactive; plain-text references are not inferred.
 
 Zoom retains the point at the center of the reading pane rather than restoring a percentage of total document height. Page layout updates in place, only nearby pages are repainted, and importing existing PDF comments no longer blocks the first page.
+
+### Definition Reminders
+Press **T** to select text, select a term, and click **Define**. Or click **Define** and type the term. The viewer looks for numbered definitions and phrases such as “we define” in the open PDF, prioritizes earlier pages, and shows excerpts with buttons to open the source pages. Nothing is sent to a model or server. This is a text-layer heuristic: it may miss definitions written in other forms, and scanned PDFs need OCR first.
 
 ### Presentation Mode
 Click the presentation button (bottom left) to enter fullscreen presentation mode. Pages are scaled to fit the screen. Press Escape or click the button again to exit.
