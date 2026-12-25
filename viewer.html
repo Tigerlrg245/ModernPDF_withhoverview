@@ -816,8 +816,21 @@
 
 .definition-marks span {
   position: absolute;
+  transform: translateY(2px);
   border-top: 1px dotted #3367a5;
 }
+
+.definition-marks-on-alt:not(.definition-alt-held) .definition-marks {
+  visibility: hidden;
+}
+
+.definition-mark-preference {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.definition-mark-preference input { margin: 0; }
 
 .definition-reminder-footer {
   display: flex;
@@ -1301,6 +1314,11 @@
     <li><strong>H:</strong> Highlight selected text</li>
     <li><strong>X:</strong> Strikethrough selected text</li>
   </ul>
+  <h3>Definition reminders</h3>
+  <label class="definition-mark-preference">
+    <input type="checkbox" id="definitionMarkPreference">
+    <span>Show definition underlines only while holding <kbd>Alt</kbd></span>
+  </label>
 </div>
     </div>
   </div>

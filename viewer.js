@@ -688,6 +688,28 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
     let definitionHideTimer;
     let definitionCard;
     let definitionRenderTask;
+    const definitionMarkPreference = el('definitionMarkPreference');
+    const definitionMarkPreferenceKey = 'definitionMarksOnAlt';
+    definitionMarkPreference.checked = localStorage.getItem(definitionMarkPreferenceKey) === '1';
+    const applyDefinitionMarkPreference = () => {
+      document.body.classList.toggle('definition-marks-on-alt', definitionMarkPreference.checked);
+    };
+    applyDefinitionMarkPreference();
+    definitionMarkPreference.addEventListener('change', () => {
+      localStorage.setItem(definitionMarkPreferenceKey, definitionMarkPreference.checked ? '1' : '0');
+      applyDefinitionMarkPreference();
+    });
+    const showDefinitionMarksOnAlt = held => document.body.classList.toggle('definition-alt-held', held);
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Alt') showDefinitionMarksOnAlt(true);
+    }, { capture: true });
+    window.addEventListener('keyup', event => {
+      if (event.key === 'Alt' || !event.altKey) showDefinitionMarksOnAlt(false);
+    }, { capture: true });
+    window.addEventListener('blur', () => showDefinitionMarksOnAlt(false));
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) showDefinitionMarksOnAlt(false);
+    });
     const termWords = /[\p{L}][\p{L}\p{N}'’-]*/gu;
     // PDF.js may split the name, parentheses and argument into separate glyphs.
     // Match the notation as written (including case and argument count).
@@ -727,6 +749,20 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           !/^(?:this|that|such|one|given|the|it|any|each|every|some|we|let|there)\b|\b(?:is|are|was|were|be|and|or|of\s+the)$/i.test(key));
     }
 
+    function followingCallEnd(line, end, subscriptRight, em) {
+      const open = line.text.slice(end).match(/^\s*\(/);
+      if (!open) return end;
+      const start = end + open[0].length - 1;
+      const [openingBox] = definitionBoxes(line, start, start + 1);
+      if (!openingBox || Math.abs(openingBox.left - subscriptRight) > em * 0.55) return end;
+      let depth = 0;
+      for (let i = start; i < Math.min(line.text.length, start + 96); i++) {
+        if (line.text[i] === '(') depth++;
+        else if (line.text[i] === ')' && --depth === 0) return i + 1;
+      }
+      return end;
+    }
+
     function notationOnLine(lines, index) {
       const line = lines[index];
       const scripts = [];
@@ -748,13 +784,19 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
           }
         }
         if (!best) continue;
-        const start = part.end - symbol.length, end = part.end;
-        const [baseBox] = definitionBoxes(line, start, end);
-        if (!baseBox) continue;
+        const start = part.end - symbol.length;
+        const end = followingCallEnd(line, part.end, best.script.right, part.size);
+        const boxes = definitionBoxes(line, start, end);
+        if (!boxes.length) continue;
         const term = `${symbol}_{${best.value}}`;
+        // One hit area for the identifier, its subscript and attached arguments.
         scripts.push({ term, key: notationKey(term), start, end, firstUse: true,
-          boxes: [{ ...baseBox, right: Math.max(baseBox.right, best.script.right),
-            bottom: Math.max(baseBox.bottom, best.script.bottom) }] });
+          boxes: [{
+            left: Math.min(best.script.x, ...boxes.map(box => box.left)),
+            right: Math.max(best.script.right, ...boxes.map(box => box.right)),
+            top: Math.min(best.script.top, ...boxes.map(box => box.top)),
+            bottom: Math.max(best.script.bottom, ...boxes.map(box => box.bottom))
+          }] });
       }
       const functions = [];
       for (const match of line.text.matchAll(functionApps)) {
@@ -1036,7 +1078,20 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       const rect = slot.canvas.getBoundingClientRect();
       const x = (event.clientX - rect.left) * data.width / rect.width;
       const y = (event.clientY - rect.top) * data.height / rect.height;
-      const hit = data.hits.find(box => x >= box.left && x <= box.right && y >= box.top && y <= box.bottom + 2);
+      // Compare distance to the glyph box in screen pixels, not to painted
+      // underline pixels. Padding covers descenders and small extraction gaps.
+      const scaleX = rect.width / data.width, scaleY = rect.height / data.height;
+      let hit, closest = Infinity;
+      for (const box of data.hits) {
+        const dx = Math.max(0, box.left - x, x - box.right) * scaleX;
+        const dy = Math.max(0, box.top - y, y - box.bottom) * scaleY;
+        if (dx > 4 || dy > 6) continue;
+        const distance = dx * dx + dy * dy;
+        if (distance < closest || (distance === closest && box === definitionHover)) {
+          hit = box;
+          closest = distance;
+        }
+      }
       if (!hit) {
         if (definitionHover && !definitionHideTimer) leaveDefinitionReminder(event);
         return;
