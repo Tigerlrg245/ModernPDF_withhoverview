@@ -43,7 +43,7 @@ Move into the preview and hover a marked internal reference to open another prev
 Zoom retains the point at the center of the reading pane rather than restoring a percentage of total document height. Page layout updates in place, only nearby pages are repainted, and importing existing PDF comments no longer blocks the first page.
 
 ### Definition Reminders
-Hover a dotted-underlined term while reading. The viewer scans the PDF in the background and marks later uses of terms it finds in definition headings or phrases like “we define … as” and “is called …”. The reminder shows an excerpt from the paper and a button to open the source page. Nothing is sent to a model or server. Detection depends on the wording and PDF text extraction, so not every definition or mention will be marked.
+Hover a dotted-underlined term while reading. The viewer scans the PDF in the background and marks later uses of terms it finds in definition headings or phrases like “we define … as” and “is called …”. Function notation such as `d(t)` is matched as an expression rather than as a word. The viewer recognizes introductions such as `d(t) := …` and “let `d(t)` be …”; an unlabelled display equality is shown as an earlier equation rather than a confirmed definition. The reminder shows an excerpt from the paper and a button to open the source page. Nothing is sent to a model or server. Detection depends on the wording and PDF text extraction, so not every definition or mention will be marked.
 
 ### Presentation Mode
 Click the presentation button (bottom left) to enter fullscreen presentation mode. Pages are scaled to fit the screen. Press Escape or click the button again to exit.
